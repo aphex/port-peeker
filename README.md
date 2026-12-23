@@ -1,8 +1,8 @@
 # Port Peeker
 
-An [Omarchy](https://omarchy.org/) bar plugin for the ports open on your machine: grouped by project, with the noisy apps muted and new or exposed ones pointed out.
+An [Omarchy](https://omarchy.org/) bar plugin for the ports open on your machine: grouped by project, with the noisy apps muted and new or exposed ones pointed out. It can also bring servers on your other machines to `localhost` over SSH.
 
-![The panel, with a project's services grouped together](screenshot.png)
+<img src="screenshot.png" width="460" alt="The panel, with a project's services grouped together, one of them flagged as new and open to the network">
 
 ## What it does
 
@@ -13,7 +13,6 @@ An [Omarchy](https://omarchy.org/) bar plugin for the ports open on your machine
 - **Pins.** A pinned service stays listed when it's down, and tells you if something else took its port.
 - **Names system ports** (`sshd`, `cups`, `tailscaled`) without root.
 - **Stops** one service or a whole group, with a second press to confirm. If it's still running after five seconds, stopping again forces it.
-
 - **Reaches your other machines.** Lists your servers on them and brings one to `localhost` here with a key press. Off until you [turn it on](#other-machines).
 
 The bar shows how many ports are open. Its dot is red for a serious concern, amber for an exposed port, and the accent color for a new one.
@@ -33,6 +32,8 @@ It needs `python3` and `ss`, and uses `docker`, `wl-copy` and `xdg-terminal-exec
 To open it with a key, bind `omarchy-shell aphex.port-peeker toggle`.
 
 ## Other machines
+
+<img src="machines.png" width="460" alt="The Other machines tab, listing servers on two machines, two of them connected to localhost">
 
 Add this to `~/.config/port-peeker/config.json` to use the machines saved in [herdr](https://herdr.dev), name some yourself, or both:
 
