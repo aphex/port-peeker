@@ -23,6 +23,10 @@ var SENSITIVE_PORTS = { 2375: "Docker API", 3306: "MySQL", 5432: "PostgreSQL", 6
 var SENSITIVE_NAMES = { "redis-server": "Redis", "valkey-server": "Valkey", "postgres": "PostgreSQL", "mysqld": "MySQL",
   "mariadbd": "MariaDB", "mongod": "MongoDB", "memcached": "Memcached" }
 
+// The units the collector runs tunnels in. They're listed with the machine
+// they lead to, not as something listening here.
+var TUNNEL_UNIT = "port-peeker-tunnel-"
+
 var FOLDED = { apps: true, system: true, muted: true, recent: true }
 
 function has(map, key) { return !!map && Object.prototype.hasOwnProperty.call(map, key) }
@@ -33,7 +37,7 @@ function isExposed(row) { return row.scope === "any" || row.scope === "lan" }
 
 function defaultConfig() {
   return { version: 1, notify: "concerning", showCount: true, refreshSeconds: 10,
-    projects: {}, assign: {}, names: {}, mute: {}, trust: {}, pins: {} }
+    projects: {}, assign: {}, names: {}, mute: {}, trust: {}, pins: {}, machines: { herdr: false, hosts: [] } }
 }
 
 // null when the text is there but isn't a config, so the caller can leave
@@ -50,6 +54,9 @@ function parseConfig(text) {
   if (Number(raw.refreshSeconds) > 0) config.refreshSeconds = Math.max(3, Math.min(300, Number(raw.refreshSeconds)))
   var maps = ["projects", "assign", "names", "mute", "trust", "pins"]
   for (var i = 0; i < maps.length; i++) config[maps[i]] = dict(raw[maps[i]])
+  var machines = dict(raw.machines)
+  config.machines = { herdr: machines.herdr === true,
+    hosts: Array.isArray(machines.hosts) ? machines.hosts.filter(function(h) { return typeof h === "string" && h }).slice(0, 20) : [] }
   return config
 }
 
@@ -134,7 +141,9 @@ function buildRows(scan, config, seen, baseline) {
   var range = scan.ephemeral || [32768, 60999]
   var rows = [], byId = {}, fixedByPid = {}
   // TCP first, so a row is named for what it serves; then fixed ports, so a random one finds its process's row waiting.
-  var listeners = (scan.listeners || []).slice().sort(function(a, b) {
+  var listeners = (scan.listeners || []).filter(function(l) {
+    return String(l.unit || "").indexOf(TUNNEL_UNIT) !== 0
+  }).sort(function(a, b) {
     return (a.proto === "udp") - (b.proto === "udp") || isEphemeral(a.port, range) - isEphemeral(b.port, range) || a.port - b.port
   })
 
@@ -218,6 +227,64 @@ function changes(before, after, now) {
   return out
 }
 
+// ---------------------------------------------------------- other machines
+
+// remotes: what the collector's `remotes` said, by host. A machine shows the
+// user's own services, each with the tunnel to it if there is one, and any
+// tunnel whose far end has gone.
+function buildMachines(remotes, tunnels, config) {
+  var claimed = {}, machines = []
+  Object.keys(remotes).forEach(function(host) {
+    var remote = remotes[host]
+    var machine = { host: host, label: remote.label || host, error: remote.error || "", pending: !remote.scan && !remote.error, rows: [] }
+    var name = host.split("@").pop()
+    var found = remote.scan ? buildRows({ ephemeral: remote.scan.ephemeral, listeners: remote.scan.listeners.filter(function(l) {
+      return l.proto === "tcp" && (l.mine || l.container)
+    }) }, config, {}, false) : []
+    found.forEach(function(row) {
+      // Two users of one machine both see its containers; the first has them.
+      if (row.muted || claimed[name + ":" + row.port]) return
+      claimed[name + ":" + row.port] = true
+      // With no group header above it, "node" alone says nothing.
+      if (row.group && RUNTIMES.indexOf(row.label) !== -1) row.label = row.group
+      row.id = "remote:" + host + ":" + row.port
+      machine.rows.push(asRemote(row, host, tunnels))
+    })
+    tunnels.forEach(function(t) {
+      if (t.host !== host || machine.rows.some(function(row) { return row.port === t.port })) return
+      machine.rows.push(asRemote({ id: "remote:" + host + ":" + t.port, port: t.port, ports: [t.port], proto: "tcp", label: ":" + t.port,
+        gone: !!remote.scan, address: "", tool: "", group: "", since: 0 }, host, tunnels))
+    })
+    machine.rows.sort(function(a, b) { return a.port - b.port })
+    machines.push(machine)
+  })
+  return machines
+}
+
+function asRemote(row, host, tunnels) {
+  row.remote = true
+  row.host = host
+  row.targets = []
+  row.concerns = []
+  row.level = 0
+  row.pinned = false
+  row.isNew = false
+  row.tunnel = tunnels.find(function(t) { return t.host === host && t.port === row.port }) || null
+  return row
+}
+
+// The same port as over there when it's free, since dev servers and logins
+// are often set up for one exact localhost address.
+function localPortFor(port, scan) {
+  var taken = {}
+  ;(scan.listeners || []).forEach(function(l) { if (l.proto === "tcp") taken[l.port] = true })
+  ;(scan.tunnels || []).forEach(function(t) { taken[t.local] = true })
+  if (port > 1023 && !taken[port]) return port
+  for (var candidate = port % 10000 + 10000; candidate < 65536; candidate += 10000) if (!taken[candidate]) return candidate
+  for (var any = 20000; any < 32768; any++) if (!taken[any]) return any
+  return 0
+}
+
 // ---------------------------------------------------------------- the panel
 
 function sectionOf(row) {
@@ -228,7 +295,7 @@ function sectionOf(row) {
 
 function matches(row, query) {
   if (!query) return true
-  var text = [row.ports.join(" "), row.label, row.autoLabel, row.group, row.tool, row.name, row.cmd, row.cwd, row.user, row.proto].join(" ").toLowerCase()
+  var text = [row.ports.join(" "), row.label, row.autoLabel, row.group, row.tool, row.name, row.cmd, row.cwd, row.user, row.proto, row.host].join(" ").toLowerCase()
   return query.toLowerCase().split(/\s+/).every(function(word) { return text.indexOf(word.replace(/^:/, "")) !== -1 })
 }
 
@@ -236,7 +303,7 @@ function isFolded(section, folded) { return has(folded, section) ? folded[sectio
 
 // The flat list the panel draws and the cursor walks: headers, rows, pinned
 // services that are down, and recent events. Searching opens every fold.
-function buildItems(rows, config, state, query) {
+function buildItems(rows, config, state, query, machines) {
   var sections = {}
   function section(key) {
     if (!sections[key]) sections[key] = { key: key, items: [], level: 0, isNew: 0, up: 0, down: 0 }
@@ -272,14 +339,23 @@ function buildItems(rows, config, state, query) {
     ds.down++
   }
 
+  var remote = {}
+  ;(machines || []).forEach(function(machine) {
+    var shown = machine.rows.filter(function(row) { return matches(row, query) })
+    if (query && !shown.length) return
+    var ms = section("machine:" + machine.host)
+    remote[ms.key] = machine
+    shown.forEach(function(row) { ms.items.push({ type: "row", key: "row:" + row.id, row: row }) })
+  })
+
   if (!query && state.recent.length) {
     state.recent.slice(0, 15).forEach(function(event, i) {
       section("recent").items.push({ type: "event", key: "event:" + i, event: event })
     })
   }
 
-  var tail = ["other", "muted", "apps", "system", "recent"]
-  function order(key) { return key === "attention" ? -1 : tail.indexOf(key) + 1 }
+  var tail = ["other", "machine", "muted", "apps", "system", "recent"]
+  function order(key) { return key === "attention" ? -1 : tail.indexOf(key.split(":")[0]) + 1 }
   var out = []
   Object.keys(sections).sort(function(a, b) {
     return order(a) - order(b) || a.toLowerCase().localeCompare(b.toLowerCase())
@@ -292,7 +368,9 @@ function buildItems(rows, config, state, query) {
       if (item.row) item.row.targets.forEach(function(t) { if (targets.indexOf(t) === -1) targets.push(t) })
     })
     var isGroup = key.indexOf("group:") === 0
-    out.push({ type: "header", key: "header:" + key, section: key, group: isGroup ? key.slice(6) : "", folded: folded,
+    var machine = remote[key]
+    out.push({ type: "header", key: "header:" + key, section: key, title: machine ? machine.label : (isGroup ? key.slice(6) : ""),
+      status: !machine ? "" : (machine.error || (machine.pending ? "pending" : (s.items.length ? "" : "idle"))), group: isGroup ? key.slice(6) : "", folded: folded,
       up: s.up, down: s.down, level: s.level, isNew: s.isNew, count: s.items.length, targets: isGroup ? targets : [],
       roots: isGroup ? s.items.map(function(i) { return i.row.root }).filter(function(r, i, all) { return r && all.indexOf(r) === i }) : [],
       ids: isGroup ? s.items.map(function(i) { return i.row.id }) : [],
@@ -300,6 +378,11 @@ function buildItems(rows, config, state, query) {
     if (!folded) out = out.concat(s.items)
   })
   return out
+}
+
+// The other tab: the machines alone, without this one's pins and history.
+function buildMachineItems(machines, config, state, query) {
+  return buildItems([], edit(config, function(c) { c.pins = {} }), { folded: state.folded, recent: [] }, query, machines)
 }
 
 function summary(rows) {
@@ -400,6 +483,7 @@ function untrust(config, row) {
 // ----------------------------------------------------------------- display
 
 function urlOf(row) {
+  if (row.remote) return row.tunnel ? "http://localhost:" + row.tunnel.local : ""
   if (row.proto !== "tcp" || !row.port) return ""
   var host = "localhost"
   var address = String(row.address || "").split("%")[0].replace(/^\[|\]$/g, "")

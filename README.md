@@ -14,11 +14,13 @@ An [Omarchy](https://omarchy.org/) bar plugin for the ports open on your machine
 - **Names system ports** (`sshd`, `cups`, `tailscaled`) without root.
 - **Stops** one service or a whole group, with a second press to confirm. If it's still running after five seconds, stopping again forces it.
 
+- **Reaches your other machines.** Lists your servers on them and brings one to `localhost` here with a key press. Off until you [turn it on](#other-machines).
+
 The bar shows how many ports are open. Its dot is red for a serious concern, amber for an exposed port, and the accent color for a new one.
 
 ## It never touches your ports
 
-Port Peeker doesn't connect to a port to find out what it is. Everything comes from `ss`, `/proc` and, when Docker has published a port, `docker ps`. Probing breaks things: an HTTP request to workerd's debug port, for one, logs an error on every Vite restart. The only request is your browser's, when you press open. A test holds a decoy port open and fails if anything connects.
+Port Peeker doesn't connect to a port to find out what it is. Everything comes from `ss`, `/proc` and, when Docker has published a port, `docker ps`. Probing breaks things: an HTTP request to workerd's debug port, for one, logs an error on every Vite restart. The only request is your browser's, when you press open. The same goes for [other machines](#other-machines): a tunnel reaches a port only once something here uses it. A test holds a decoy port open and fails if anything connects.
 
 ## Install
 
@@ -29,6 +31,21 @@ omarchy plugin add https://github.com/aphex/port-peeker.git --enable
 It needs `python3` and `ss`, and uses `docker`, `wl-copy` and `xdg-terminal-exec` if they're there.
 
 To open it with a key, bind `omarchy-shell aphex.port-peeker toggle`.
+
+## Other machines
+
+Add this to `~/.config/port-peeker/config.json` to use the machines saved in [herdr](https://herdr.dev), name some yourself, or both:
+
+```json
+"machines": { "herdr": true, "hosts": ["me@workstation"] }
+```
+
+An *Other machines* tab appears (`o` switches to it), with a section for each listing your servers there. `Enter` on one opens an SSH tunnel to it and then your browser. It keeps the same port number when that's free here, and otherwise adds 10000, so `:5173` becomes `:15173`.
+
+- It uses your own SSH setup, and needs a login that works without a prompt. The other machine needs `python3` and `ss`; nothing is installed there.
+- Machines are contacted only while that tab is showing: when you open it, then every 30 seconds, or when you press `r`. The tab itself says how many tunnels are open, which it knows without asking them.
+- Tunnels listen on localhost only. They reconnect by themselves and last until you disconnect them or log out.
+- A server that only listens on its own localhost works too.
 
 ## Keys
 
@@ -44,7 +61,9 @@ To open it with a key, bind `omarchy-shell aphex.port-peeker toggle`.
 | `m` | Mute or unmute | Mute |
 | `f` | It's fine, stop warning me (again to undo) | |
 | `x` | Stop | Stop everything in it |
-| `/` | Search everything, folded sections too | |
+| `c` | On another machine's port: connect or disconnect | |
+| `o` | Switch between this machine and the others | Same |
+| `/` | Search the tab, folded sections too | |
 | `r` | Refresh | |
 
 ## Settings
@@ -57,6 +76,7 @@ The panel saves to `~/.config/port-peeker/config.json`, which you can also edit 
 | `showCount` | `true` | Show the number in the bar |
 | `refreshSeconds` | `10` | Time between scans while the panel is closed (it's 2 while open) |
 | `projects` | `{}` | Project folder → group name |
+| `machines` | off | [Other machines](#other-machines) to list |
 
 What it has seen is kept in `~/.local/state/port-peeker/state.json`.
 

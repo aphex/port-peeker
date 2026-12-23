@@ -27,12 +27,22 @@ Item {
   property bool scanned: false
   property bool scanFailed: false
   property int openPanels: 0
+  // How many panels are showing the machines tab.
+  property int machineViews: 0
   property real now: Date.now() / 1000
 
   // target -> when it was asked to stop, in seconds.
   property var stopping: ({})
   property string notice: ""
   property var notified: ({})
+
+  // host -> what the last look at that machine found.
+  property var remotes: ({})
+  readonly property bool hasMachines: config.machines.herdr || config.machines.hosts.length > 0
+  readonly property var machines: hasMachines ? Model.buildMachines(remotes, scan.tunnels || [], config) : []
+  // The tunnel to open in the browser once it's up.
+  property var opening: null
+  signal tunnelOpened()
 
   readonly property var rows: Model.buildRows(scan, config, stored.seen, stored.baseline)
   readonly property var summary: Model.summary(rows)
@@ -41,6 +51,62 @@ Item {
   function refresh() {
     if (ready && !scanProcess.running) scanProcess.running = true
   }
+
+  readonly property bool lookingAround: remoteProcess.running
+  readonly property int connected: (scan.tunnels || []).length
+
+  // Other machines are only contacted while their tab is showing.
+  function refreshRemotes() {
+    if (ready && hasMachines && machineViews > 0 && !remoteProcess.running) remoteProcess.running = true
+  }
+  onHasMachinesChanged: { remotes = {}; refreshRemotes() }
+
+  function setRemote(line) {
+    var result
+    try { result = JSON.parse(line) } catch (e) { return }
+    var next = {}
+    if (Array.isArray(result.machines)) {
+      result.machines.forEach(function(m) { next[m.host] = remotes[m.host] || { label: m.label } })
+    } else {
+      for (var host in remotes) next[host] = remotes[host]
+      next[result.host] = result
+    }
+    if (JSON.stringify(next) !== JSON.stringify(remotes)) remotes = next
+  }
+
+  function connectTunnel(row, open) {
+    if (tunnelProcess.running) return
+    var local = row.tunnel ? row.tunnel.local : Model.localPortFor(row.port, scan)
+    if (!local) { say("tunnel"); return }
+    opening = { local: local, open: open, until: Date.now() + 12000 }
+    if (row.tunnel) return
+    tunnelProcess.command = [collector, "connect", row.host, row.address || "", String(row.port), String(local)]
+    tunnelProcess.running = true
+  }
+
+  function disconnectTunnel(row) {
+    if (!row.tunnel || tunnelProcess.running) return
+    opening = null
+    tunnelProcess.command = [collector, "disconnect", String(row.tunnel.local)]
+    tunnelProcess.running = true
+  }
+
+  function checkOpening() {
+    if (!opening) return
+    var asked = opening
+    if ((scan.tunnels || []).some(function(t) { return t.local === asked.local && t.up })) {
+      opening = null
+      if (!asked.open) return
+      Quickshell.execDetached(["xdg-open", "http://localhost:" + asked.local])
+      tunnelOpened()
+    } else if (Date.now() > asked.until) {
+      opening = null
+      say("tunnel")
+    }
+  }
+
+  function machinesShown() { machineViews++; refreshRemotes() }
+  function machinesHidden() { machineViews = Math.max(0, machineViews - 1) }
 
   function panelOpened() { openPanels++; refresh() }
   function panelClosed() {
@@ -191,6 +257,29 @@ Item {
     stdout: StdioCollector { onStreamFinished: root.applyScan(text) }
     onExited: function(code) { if (code !== 0) root.scanFailed = true }
   }
+
+  Process {
+    id: remoteProcess
+    command: [root.collector, "remotes"].concat(root.config.machines.herdr ? ["--herdr"] : [], root.config.machines.hosts)
+    stdout: SplitParser { onRead: function(line) { root.setRemote(line) } }
+  }
+
+  Process {
+    id: tunnelProcess
+    stdout: StdioCollector {
+      onStreamFinished: if (text.indexOf('"error"') !== -1) { root.opening = null; root.say("tunnel") }
+    }
+    onExited: root.refresh()
+  }
+
+  Timer {
+    interval: 300
+    running: root.opening !== null
+    repeat: true
+    onTriggered: { root.checkOpening(); root.refresh() }
+  }
+
+  Timer { interval: 30000; running: root.machineViews > 0 && root.hasMachines; repeat: true; onTriggered: root.refreshRemotes() }
 
   Process {
     id: stopProcess

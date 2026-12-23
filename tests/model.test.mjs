@@ -176,3 +176,43 @@ test("dynamic text never reaches an AutoText sink", () => {
     for (const match of source.matchAll(/\bText \{([\s\S]{0,60})/g)) assert.match(match[1], /textFormat: Text\.PlainText/)
   }
 })
+
+const remote = (listeners, extra) => ({ label: "studio", scan: { ephemeral: [32768, 60999], listeners }, ...extra })
+
+test("a machine lists the user's services there, with their tunnels, and nothing else", () => {
+  const listeners = [auth(), claude(), { proto: "tcp", port: 22, scope: "any", pid: 0, unit: "sshd", user: "root", mine: false }]
+  const tunnels = [{ host: "me@studio", port: 5173, local: 15173, up: true }, { host: "me@studio", port: 9999, local: 9999, up: false }]
+  const [machine] = M.buildMachines({ "me@studio": remote(listeners) }, tunnels, M.defaultConfig())
+  assert.deepEqual(plain(machine.rows.map(r => [r.port, r.label, r.gone === true, r.targets.length])), [[5173, "auth", false, 0], [9999, ":9999", true, 0]])
+  assert.equal(M.urlOf(machine.rows[0]), "http://localhost:15173")
+})
+
+test("a bare runtime on another machine goes by its project", () => {
+  const [machine] = M.buildMachines({ a: remote([auth({ rel: "", tool: "node" })]) }, [], M.defaultConfig())
+  assert.equal(machine.rows[0].label, "acme-store")
+})
+
+test("an unreachable machine still gets a header saying so", () => {
+  const machines = M.buildMachines({ "me@studio": { label: "studio", error: "offline" } }, [], M.defaultConfig())
+  const [header] = M.buildItems([], M.defaultConfig(), M.parseState(""), "", machines)
+  assert.deepEqual([header.title, header.status, header.targets.length], ["studio", "offline", 0])
+})
+
+test("a tunnel is not a local listener, and keeps the port when it can", () => {
+  const scan = { listeners: [auth(), listener({ port: 3000, name: "ssh", unit: "port-peeker-tunnel-3000" })], tunnels: [] }
+  assert.equal(M.buildRows(scan, M.defaultConfig(), {}, true).length, 1)
+  assert.deepEqual([8080, 5173, 3000, 80].map(p => M.localPortFor(p, scan)), [8080, 15173, 13000, 10080])
+})
+
+test("other machines are off until asked for", () => {
+  assert.deepEqual(plain(M.parseConfig("{}").machines), { herdr: false, hosts: [] })
+  assert.deepEqual(plain(M.parseConfig('{"machines":{"herdr":true,"hosts":["a",5]}}').machines), { herdr: true, hosts: ["a"] })
+})
+
+test("the machines tab holds machines only, and the main one none", () => {
+  const pinned = M.togglePin(M.defaultConfig(), rowsOf([auth()])[0])
+  const state = M.parseState('{"recent":[{"label":"x"}]}')
+  const machines = M.buildMachines({ a: remote([auth()]) }, [], pinned)
+  assert.deepEqual(headers(M.buildMachineItems(machines, pinned, state, "")), ["machine:a"])
+  assert.deepEqual(headers(M.buildItems([], pinned, state, "")), ["group:acme-store", "recent"])
+})

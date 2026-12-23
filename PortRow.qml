@@ -15,6 +15,8 @@ CursorSurface {
   readonly property bool header: item.type === "header"
   readonly property bool event: item.type === "event"
   readonly property var row: item.type === "row" ? item.row : null
+  readonly property bool remote: row !== null && row.remote === true
+  readonly property var tunnel: remote ? row.tunnel : null
   readonly property bool down: row !== null && row.down === true
   readonly property var service: panel.service
   readonly property var strings: panel.strings
@@ -90,10 +92,12 @@ CursorSurface {
             ? root.strings.tn("row.confirmGroup", root.targets.length).arg(Commons.I18n.formatNumber(root.targets.length))
             : root.strings.t("row.confirm")
           if (root.stopState) return root.strings.t("row." + root.stopState)
-          if (root.header) return root.item.peek
+          if (root.header) return root.item.status ? root.strings.t("machine." + root.item.status) : root.item.peek
           if (root.event) return root.strings.t(root.item.event.opened ? "event.opened" : "event.closed") + (root.item.event.group ? "  ·  " + root.item.event.group : "")
           if (root.down) return root.row.takenBy ? root.strings.t("row.takenBy").arg(root.row.takenBy) : root.strings.t("row.down")
           var row = root.row, parts = []
+          if (root.remote && row.gone) return root.strings.t("machine.gone")
+          if (root.remote && row.group && row.group !== row.label) parts.push(row.group)
           if (row.kind === "app") return row.ports.slice(0, 12).map(function(p) { return ":" + p }).join(" ")
           if (row.tool && row.tool !== row.label) parts.push(row.tool)
           if (row.worktree) parts.push(row.worktree)
@@ -127,8 +131,14 @@ CursorSurface {
           text: root.header ? root.strings.t("header.down").arg(Commons.I18n.formatNumber(root.item.down)) : ""
           tint: root.panel.dim
         }
+        // Where a tunnel comes out on this machine.
         Chip {
-          readonly property string scope: root.row && !root.down && root.row.proto === "tcp" ? root.row.scope : ""
+          visible: root.tunnel !== null
+          text: !root.tunnel ? "" : (root.tunnel.up ? root.strings.t("chip.here").arg(root.tunnel.local) : root.strings.t("chip.connecting"))
+          tint: root.tunnel && root.tunnel.up ? Commons.Color.accent : Commons.Color.warning
+        }
+        Chip {
+          readonly property string scope: root.row && !root.down && !root.remote && root.row.proto === "tcp" ? root.row.scope : ""
           visible: !actions.visible && (scope === "any" || scope === "lan" || scope === "tailnet")
           text: visible ? root.strings.t("chip." + scope) : ""
           tint: root.row && root.row.level > 0 ? root.levelColor : root.panel.dim
@@ -159,38 +169,45 @@ CursorSurface {
             onClicked: root.panel.openRow(root.row)
           }
           Action {
-            shown: root.row !== null && !root.down
+            shown: root.row !== null && !root.down && (!root.remote || root.tunnel !== null)
             iconText: "󰆏"; tooltipText: root.strings.t("action.copy")
             onClicked: root.panel.copyRow(root.row)
           }
           Action {
-            shown: root.row !== null && !root.down && root.row.cwd !== "" && root.row.kind !== "app"
+            shown: root.remote
+            iconText: root.tunnel ? "󰌙" : "󰌘"
+            tooltipText: root.strings.t(root.tunnel ? "action.disconnect" : "action.connect")
+            onClicked: root.panel.toggleTunnel(root.row)
+          }
+          Action {
+            shown: !root.remote && root.row !== null && !root.down && root.row.cwd !== "" && root.row.kind !== "app"
             iconText: "󰆍"; tooltipText: root.strings.t("action.terminal")
             onClicked: root.panel.terminalAt(root.row)
           }
           Action {
-            shown: root.row !== null && root.row.kind !== "app"
+            shown: !root.remote && root.row !== null && root.row.kind !== "app"
             iconText: "󱉆"; tooltipText: root.strings.t("action.group")
             onClicked: root.panel.beginEdit("group", root.row)
           }
           Action {
+            shown: !root.remote
             iconText: "󰲶"; tooltipText: root.strings.t("action.rename")
             onClicked: root.header ? root.panel.beginEdit("renameGroup", root.item) : root.panel.beginEdit("rename", root.row)
           }
           Action {
-            shown: root.row !== null && root.row.kind !== "app"
+            shown: !root.remote && root.row !== null && root.row.kind !== "app"
             iconText: root.row && root.row.pinned ? "󰐄" : "󰤱"
             tooltipText: root.strings.t(root.row && root.row.pinned ? "action.unpin" : "action.pin")
             onClicked: root.service.setConfig(Model.togglePin(root.panel.config, root.row))
           }
           Action {
             readonly property bool trusted: root.row !== null && !root.down && !root.row.level && Model.hasTrust(root.panel.config, root.row)
-            shown: root.row !== null && (root.row.level > 0 || trusted)
+            shown: !root.remote && root.row !== null && (root.row.level > 0 || trusted)
             iconText: trusted ? "󰀪" : "󰳈"; tooltipText: root.strings.t(trusted ? "action.untrust" : "action.trust")
             onClicked: root.panel.trust(root.row)
           }
           Action {
-            shown: !root.down
+            shown: !root.down && !root.remote
             iconText: root.row && root.row.muted ? "󰛐" : "󰛑"
             tooltipText: root.strings.t(root.row && root.row.muted ? "action.unmute" : "action.mute")
             onClicked: root.panel.mute(root.item)

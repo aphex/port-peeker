@@ -40,6 +40,23 @@ class Parsing(unittest.TestCase):
             self.assertEqual(c.tool_of(list(argv), "node"), tool, argv)
 
 
+class Remote(unittest.TestCase):
+    def test_refuses_anything_but_hosts_and_ports(self):
+        for args in [("-oProxyCommand=x", "", "80", "8080"), ("a b", "", "80", "8080"), ("a", "$(id)", "80", "8080"),
+                     ("a", "", "0", "8080"), ("a", "", "80", "80"), ("a", "", "80", "x")]:
+            self.assertEqual(c.connect(*args), {"error": "invalid"}, args)
+        self.assertEqual(c.disconnect("*"), {"error": "invalid"})
+        self.assertEqual(c.scan_remote("x", "-oProxyCommand=x")["error"], "invalid")
+
+    def test_bounds_what_a_machine_sends(self):
+        self.assertEqual(c.tidy({"a": "x\x1b" * 1000, "b": [1] * 9999})["a"][:2], "x ")
+        self.assertEqual(len(c.tidy([1] * 9999)), c.MAX_LISTENERS)
+
+    def test_this_machine_is_not_remote(self):
+        self.assertTrue(c.is_here("other@localhost") and c.is_here(os.uname().nodename))
+        self.assertFalse(c.is_here("me@studio"))
+
+
 class Projects(unittest.TestCase):
     def test_monorepo_and_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,7 +94,7 @@ class Live(unittest.TestCase):
 
     def test_never_connects(self):
         """The decoy: listed by name and port, and never spoken to."""
-        self.assertNotRegex(open(PATH).read(), r"(?m)^\s*(import|from) (socket|http|urllib|ssl|asyncio)")
+        self.assertNotRegex(c.read(PATH, 1 << 20), r"(?m)^\s*(import|from) (socket|http|urllib|ssl|asyncio)")
         with socket.create_server(("127.0.0.1", 0)) as decoy:
             decoy.settimeout(0.5)
             for _ in range(3):

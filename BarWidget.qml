@@ -30,7 +30,16 @@ Panel {
   property string copied: ""
   readonly property Item ui: panel.loadedContent
 
-  readonly property var items: service && opened ? Model.buildItems(service.rows, config, service.stored, query) : []
+  // Which tab is up. It opens on this machine every time.
+  property bool elsewhere: false
+  readonly property bool hasMachines: service !== null && service.hasMachines
+  onHasMachinesChanged: if (!hasMachines) elsewhere = false
+  readonly property bool watchingMachines: opened && elsewhere
+  onWatchingMachinesChanged: countMachines(watchingMachines)
+
+  readonly property var items: !service || !opened ? []
+    : (elsewhere ? Model.buildMachineItems(service.machines, config, service.stored, query)
+      : Model.buildItems(service.rows, config, service.stored, query))
   // The rows only redraw when something on them changed, so a rescan
   // doesn't blink the panel or drop a tooltip.
   property var shownItems: []
@@ -59,7 +68,26 @@ Panel {
     else service.panelClosed()
   }
 
+  property bool machinesCounted: false
+  function countMachines(shown) {
+    if (!service || machinesCounted === shown) return
+    machinesCounted = shown
+    if (shown) service.machinesShown()
+    else service.machinesHidden()
+  }
+
+  function showTab(machines) {
+    if (elsewhere === machines || (machines && !hasMachines)) return
+    if (editing) endEdit()
+    query = ""
+    cursorKey = ""
+    armedKey = ""
+    elsewhere = machines
+    if (ui) ui.flick.contentY = 0
+  }
+
   onOpenedChanged: {
+    elsewhere = false
     count(opened)
     if (opened) {
       cursorKey = ""
@@ -69,10 +97,10 @@ Panel {
     }
     armedKey = ""
   }
-  onServiceChanged: { counted = false; count(opened) }
-  Component.onDestruction: if (service && counted) service.panelClosed()
+  onServiceChanged: { counted = false; machinesCounted = false; count(opened); countMachines(watchingMachines) }
+  Component.onDestruction: { count(false); countMachines(false) }
 
-  function label(section) { return section.group || strings.t("section." + section.section) }
+  function label(section) { return section.title || strings.t("section." + section.section) }
 
   function ageText(since) {
     if (!since || !service) return ""
@@ -112,7 +140,18 @@ Panel {
     else if (item.type === "row" && !item.row.down && item.row.kind !== "system") openRow(item.row)
   }
 
+  Connections {
+    target: root.service
+    function onTunnelOpened() { root.close() }
+  }
+
+  function toggleTunnel(row) {
+    if (row.tunnel) service.disconnectTunnel(row)
+    else service.connectTunnel(row, false)
+  }
+
   function openRow(row) {
+    if (row.remote && !(row.tunnel && row.tunnel.up)) { service.connectTunnel(row, true); return }
     var url = Model.urlOf(row)
     if (!url) return
     Quickshell.execDetached(["xdg-open", url])
@@ -120,6 +159,7 @@ Panel {
   }
 
   function copyRow(row) {
+    if (row.remote && !row.tunnel) return
     var url = Model.urlOf(row) || String(row.port)
     Quickshell.execDetached(["wl-copy", "--", url])
     copied = url
@@ -133,6 +173,7 @@ Panel {
   }
 
   function stop(item) {
+    if (item.row && item.row.remote) { service.disconnectTunnel(item.row); return }
     var targets = item.type === "header" ? item.targets : (item.row ? item.row.targets : [])
     if (!targets.length) return
     if (armedKey !== item.key) {
@@ -186,8 +227,14 @@ Panel {
   function key(text) {
     var item = current
     var row = item && item.type === "row" ? item.row : null
+    if (text === "o") { showTab(!elsewhere); return }
+    if (row && row.remote && text !== "/" && text !== "r") {
+      if (text === "c") toggleTunnel(row)
+      else if (text === "y") copyRow(row)
+      return
+    }
     if (text === "/") beginEdit("search")
-    else if (text === "r") service.refresh()
+    else if (text === "r") { service.refresh(); service.refreshRemotes() }
     else if (!item) return
     else if (text === "n") {
       if (row) beginEdit("rename", row)
@@ -297,7 +344,7 @@ Panel {
             anchors.left: title.right
             anchors.leftMargin: Style.space(10)
             anchors.right: searchButton.left
-            text: root.service && root.service.scanned ? button.tooltipText : ""
+            text: root.service && root.service.scanned && !root.elsewhere ? button.tooltipText : ""
             color: root.dim
             font.pixelSize: Style.font.bodySmall
           }
@@ -310,6 +357,33 @@ Panel {
             foreground: root.foreground
             fontFamily: root.fontFamily
             onClicked: root.editing === "search" ? root.cancelEdit() : root.beginEdit("search")
+          }
+        }
+
+        Row {
+          visible: root.hasMachines
+          spacing: Style.space(6)
+
+          Button {
+            text: strings.t("tab.here")
+            selected: !root.elsewhere
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            verticalPadding: Style.space(4)
+            onClicked: root.showTab(false)
+          }
+          Button {
+            text: root.service && root.service.connected
+              ? strings.tn("tab.machinesConnected", root.service.connected).arg(Commons.I18n.formatNumber(root.service.connected))
+              : strings.t("tab.machines")
+            selected: root.elsewhere
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            verticalPadding: Style.space(4)
+            tooltipText: strings.t("tab.hint")
+            onClicked: root.showTab(true)
           }
         }
 
@@ -370,9 +444,10 @@ Panel {
             color: root.dim
             text: {
               if (!root.service) return strings.t("noService")
-              if (root.service.scanFailed) return strings.t("scanFailed")
+              if (root.service.scanFailed && !root.elsewhere) return strings.t("scanFailed")
               if (!root.service.scanned) return strings.t("loading")
               if (root.query) return root.shownItems.length ? "" : strings.t("noMatches")
+              if (root.elsewhere) return root.shownItems.length ? "" : strings.t(root.service.lookingAround ? "machine.pending" : "noMachines")
               return root.summary.open || root.shownItems.some(function(i) { return i.group || i.section === "other" }) ? "" : strings.t("empty")
             }
           }
@@ -402,6 +477,7 @@ Panel {
           if (notice === "copied") return strings.t("notice.copied").arg(root.copied)
           if (notice) return strings.t("notice." + notice)
           if (root.editing) return strings.t(root.editing === "search" ? "hint.search" : "hint.edit")
+          if (root.elsewhere) return strings.t("hint.remote")
           return strings.t(root.current && root.current.type === "header" ? "hint.header" : "hint.row")
         }
       }
