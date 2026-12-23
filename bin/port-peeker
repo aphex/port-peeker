@@ -1,0 +1,372 @@
+#!/usr/bin/python3 -I
+"""Collector for Port Peeker. Standard library only, never needs root.
+
+It never connects to a port it finds, not even to see what answers: a probe
+can upset a service that speaks no HTTP or use up a one-shot listener. All it
+knows comes from ss, /proc and, for published containers, `docker ps`.
+
+  port-peeker scan                      print every listening socket as JSON
+  port-peeker stop [--force] TARGET...  stop processes or containers
+
+A stop TARGET is `pid:starttime` or `container:<id>`. The start time pins the
+process, so a pid that was reused since the scan is never signalled.
+"""
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+
+ME = os.getuid()
+HOME = os.path.realpath(os.path.expanduser("~"))
+TICKS = os.sysconf("SC_CLK_TCK")
+MARKERS = ("package.json", "pyproject.toml", "Cargo.toml", "go.mod", "compose.yaml",
+           "compose.yml", "docker-compose.yml", "docker-compose.yaml", "Gemfile", "composer.json",
+           "mix.exs", "deno.json", "build.gradle", "pom.xml")
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tmux: server", "screen"}
+RUNTIMES = {"node", "bun", "deno", "python", "python3", "ruby", "java", "php", "perl", "npx",
+            "npm", "pnpm", "yarn", "uv", "tsx", "ts-node", "dotnet", "electron"}
+GENERIC = {"index", "main", "server", "cli", "app", "start", "run", "dev", "bin", "dist", "src", "build", "__main__"}
+SOCKET = re.compile(r"^(tcp|udp)\s+(\S+)\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$")
+USERS = re.compile(r'\("(.*?)",pid=(\d+),fd=\d+\)')
+MAX_LISTENERS = 500
+
+
+def clip(text, limit=300):
+    """Bound a string from outside and drop its control characters."""
+    return "".join(c if c.isprintable() else " " for c in str(text or ""))[:limit]
+
+
+def read(path, limit=8192):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def link(path):
+    try:
+        return os.readlink(path)
+    except OSError:
+        return ""
+
+
+def output(argv, timeout=4):
+    try:
+        return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=timeout, check=True).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def stat_of(pid):
+    """(ppid, starttime) from /proc; comm may hold spaces and parens, so cut after the last one."""
+    fields = read(f"/proc/{pid}/stat").rpartition(") ")[2].split()
+    return (int(fields[1]), fields[19]) if len(fields) > 19 else (0, "")
+
+
+def scope_of(address):
+    """Who can reach a bind address: local, tailnet, lan, any, or multicast."""
+    host = address.strip("[]").split("%")[0].strip("[]").lower()
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    if host in ("*", "0.0.0.0", "::", ""):
+        return "any"
+    if host == "::1" or host.startswith("127."):
+        return "local"
+    if host.startswith("ff") and ":" in host:
+        return "multicast"
+    if host.startswith("fd7a:115c:a1e0"):
+        return "tailnet"
+    parts = host.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        first, second = int(parts[0]), int(parts[1])
+        if 224 <= first <= 239:
+            return "multicast"
+        if first == 100 and 64 <= second <= 127:
+            return "tailnet"
+    return "lan"
+
+
+SCOPES = ["local", "multicast", "tailnet", "lan", "any"]
+
+
+def parse_ss(text):
+    sockets = []
+    for line in text.splitlines():
+        m = SOCKET.match(line.strip())
+        if not m or (m[1] == "tcp" and m[2] != "LISTEN"):
+            continue
+        address, _, port = m[3].rpartition(":")
+        if not port.isdigit():
+            continue
+        rest = m[4]
+        uid = re.search(r"\buid:(\d+)", rest)
+        group = re.search(r"\bcgroup:(\S+)", rest)
+        sockets.append({
+            "proto": m[1], "port": int(port), "address": clip(address, 80), "scope": scope_of(address),
+            "pids": sorted({int(p) for _, p in USERS.findall(rest)}),
+            "uid": int(uid[1]) if uid else 0,
+            "cgroup": group[1] if group else "",
+        })
+    return sockets
+
+
+def unit_of(cgroup):
+    """The innermost systemd service or socket a cgroup belongs to."""
+    for part in reversed(cgroup.split("/")):
+        if part.endswith((".service", ".socket")) and not part.startswith("user@"):
+            name = part.rsplit(".", 1)[0]
+            return clip(re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), name), 80)
+    return ""
+
+
+def main_repo(gitfile):
+    """The main checkout behind a worktree's .git file, or "" (a submodule, say)."""
+    m = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/[^/]+\s*$", read(gitfile))
+    return os.path.realpath(os.path.join(os.path.dirname(gitfile), m[1])) if m else ""
+
+
+def project_of(cwd):
+    """(root, path within it, worktree name) of the project a directory is in."""
+    if not cwd.startswith("/") or cwd in ("/", HOME):
+        return None
+    marker, path = "", cwd
+    while path not in ("/", HOME):
+        git = os.path.join(path, ".git")
+        if os.path.isdir(git):
+            return path, os.path.relpath(cwd, path), ""
+        if os.path.isfile(git):
+            repo = main_repo(git)
+            if repo:
+                return repo, os.path.relpath(cwd, path), os.path.basename(path)
+        if any(os.path.isfile(os.path.join(path, name)) for name in MARKERS):
+            marker = path
+        path = os.path.dirname(path)
+    return (marker, os.path.relpath(cwd, marker), "") if marker else None
+
+
+def package_dir(root, rel):
+    """The nearest directory with a manifest of its own, so a server started in src/ is named for its package."""
+    path = rel
+    while path not in ("", "."):
+        if any(os.path.isfile(os.path.join(root, path, name)) for name in MARKERS):
+            return path
+        path = os.path.dirname(path)
+    return "" if rel == "." else rel
+
+
+def tool_of(argv, comm):
+    """What is really running: `vite` for `node /…/node_modules/vite/bin/vite.js --port 5173`."""
+    if not argv:
+        return comm
+    first = os.path.basename(argv[0].split(" ")[0]) or comm
+    if re.sub(r"[\d.]+$", "", first) not in RUNTIMES:
+        return first
+    module = False
+    takes_value = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "-cp", "-classpath", "--env-file"}
+    skip = False
+    for arg in argv[1:]:
+        if skip:
+            skip = False
+        elif arg == "-m":
+            module = True
+        elif module:
+            return arg
+        elif arg in ("-e", "-c", "-p", "--eval", "--print"):
+            return first
+        elif arg.startswith("-"):
+            skip = arg in takes_value
+        elif arg in ("run", "exec", "x", "dlx"):
+            continue
+        else:
+            if "node_modules/" in arg:
+                parts = arg.rpartition("node_modules/")[2].split("/")
+                if parts[0] in (".bin", ".pnpm") and len(parts) > 1:
+                    return parts[1]
+                return "/".join(parts[:2]) if parts[0].startswith("@") else parts[0]
+            stem = os.path.basename(arg.rstrip("/")).split(".")[0]
+            if stem in GENERIC:
+                named = [p for p in os.path.dirname(arg).split("/") if p not in GENERIC | {"", ".", ".."}]
+                if named:
+                    return named[-1]
+                return first
+            return stem or first
+    return first
+
+
+def ancestors_of(ppid):
+    """(names, pids) of the programs above a process, stopping at the first shell.
+
+    A dev server typed into a terminal has a shell between it and the terminal,
+    editor or agent it was started from; a helper such a program spawned for
+    itself does not. That difference is what tells the two apart.
+    """
+    names, pids = [], []
+    for _ in range(12):
+        if ppid <= 1:
+            break
+        comm = read(f"/proc/{ppid}/comm").strip()
+        if not comm or comm in SHELLS or comm == "systemd":
+            break
+        pids.append(ppid)
+        names.append(clip(comm, 40))
+        exe = os.path.basename(link(f"/proc/{ppid}/exe").removesuffix(" (deleted)"))
+        if exe and exe != comm:
+            names.append(clip(exe, 40))
+        ppid = stat_of(ppid)[0]
+    return names, pids
+
+
+def describe(pid, boot):
+    ppid, start = stat_of(pid)
+    if not start:
+        return None
+    comm = re.sub(r"-MainThread$", "", read(f"/proc/{pid}/comm").strip())
+    argv = [a for a in read(f"/proc/{pid}/cmdline", 16384).split("\0") if a]
+    exe = link(f"/proc/{pid}/exe")
+    cwd = link(f"/proc/{pid}/cwd").removesuffix(" (deleted)")
+    binary = os.path.basename(exe.removesuffix(" (deleted)"))
+    if comm in ("MainThread", "main", "") and binary:
+        comm = binary
+    ancestors, parents = ancestors_of(ppid)
+    info = {
+        "pid": pid, "start": start, "since": int(boot + int(start) / TICKS),
+        "name": clip(comm, 60), "binary": clip(binary, 60), "exe": clip(exe),
+        "tool": clip(tool_of(argv, comm), 60), "cmd": clip(" ".join(argv)), "cwd": clip(cwd),
+        "ancestors": ancestors, "parents": parents,
+    }
+    project = project_of(cwd)
+    if project:
+        root, rel, worktree = project
+        info.update(root=clip(root), rel=clip(package_dir(root, rel)), worktree=clip(worktree, 80))
+    return info
+
+
+def containers():
+    """Published ports by (proto, port). Docker's proxy runs as root, so /proc can't tell us whose they are."""
+    text = output(["docker", "ps", "--no-trunc", "--format", "{{json .}}"])
+    found = {}
+    for line in (text or "").splitlines()[:200]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        labels = dict(p.split("=", 1) for p in row.get("Labels", "").split(",") if "=" in p)
+        info = {"id": clip(row.get("ID"), 64), "name": clip(row.get("Names"), 80), "image": clip(row.get("Image"), 120),
+                "service": clip(labels.get("com.docker.compose.service"), 80),
+                "project": clip(labels.get("com.docker.compose.project"), 80),
+                "dir": clip(labels.get("com.docker.compose.project.working_dir"))}
+        for m in re.finditer(r":(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)", row.get("Ports", "")):
+            for port in range(int(m[1]), min(int(m[2] or m[1]), int(m[1]) + 200) + 1):
+                found[(m[3], port)] = info
+    return found
+
+
+def user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def scan():
+    text = output(["ss", "-Htulnpe"])
+    if text is None:
+        return {"error": "ss"}
+    sockets = parse_ss(text)
+    boot = next((int(l.split()[1]) for l in read("/proc/stat", 1 << 20).splitlines() if l.startswith("btime")), 0)
+    ports = read("/proc/sys/net/ipv4/ip_local_port_range").split()
+    docker = containers() if any("docker" in s["cgroup"] and not s["pids"] for s in sockets) else {}
+
+    processes, merged = {}, {}
+    for s in sockets:
+        # Workers sharing a socket are one listener: the oldest process, which spawned the rest.
+        pid = 0
+        for candidate in s["pids"]:
+            if candidate not in processes:
+                processes[candidate] = describe(candidate, boot)
+            if processes[candidate] and (not pid or int(processes[candidate]["start"]) < int(processes[pid]["start"])):
+                pid = candidate
+        container = docker.get((s["proto"], s["port"])) if not pid else None
+        unit = unit_of(s["cgroup"])
+        key = (s["proto"], s["port"], pid or (container and container["id"]) or f"{s['uid']}/{unit}")
+        row = merged.get(key)
+        if row:
+            row["addresses"].append(s["address"])
+            row["scope"] = max(row["scope"], s["scope"], key=SCOPES.index)
+            continue
+        row = {"proto": s["proto"], "port": s["port"], "scope": s["scope"], "addresses": [s["address"]],
+               "mine": s["uid"] == ME, "user": clip(user_name(s["uid"]), 40), "unit": unit, "pid": 0}
+        if pid:
+            row.update(processes[pid])
+        elif container:
+            row["container"] = container
+            project = project_of(os.path.realpath(container["dir"])) if container["dir"] else None
+            if project:
+                row["root"], row["rel"] = clip(project[0]), ""
+        merged[key] = row
+
+    listeners = sorted(merged.values(), key=lambda r: (r["port"], r["proto"]))[:MAX_LISTENERS]
+    return {
+        "listeners": listeners,
+        "ephemeral": [int(p) for p in ports] if len(ports) == 2 else [32768, 60999],
+        "firewall": "ENABLED=yes" in read("/etc/ufw/ufw.conf"),
+        "home": HOME,
+    }
+
+
+def stop_process(target, force):
+    pid, _, start = target.partition(":")
+    if not pid.isdigit() or not start.isdigit() or int(pid) <= 1:
+        return "invalid"
+    # A pidfd holds on to this exact process, so nothing can swap the pid between the check and the signal.
+    try:
+        fd = os.pidfd_open(int(pid))
+    except OSError:
+        return "gone"
+    try:
+        if stat_of(pid)[1] != start:
+            return "gone"
+        signal.pidfd_send_signal(fd, signal.SIGKILL if force else signal.SIGTERM)
+        return "sent"
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "denied"
+    finally:
+        os.close(fd)
+
+
+def stop(targets, force):
+    results = {}
+    for target in targets[:100]:
+        if target.startswith("container:"):
+            ident = target[10:]
+            ok = re.fullmatch(r"[0-9a-f]{12,64}", ident) and output(
+                ["docker", "kill" if force else "stop", ident], timeout=20) is not None
+            results[target] = "sent" if ok else "denied"
+        else:
+            results[target] = stop_process(target, force)
+    return results
+
+
+def main(args):
+    if args[:1] == ["scan"]:
+        result = scan()
+    elif args[:1] == ["stop"] and len(args) > 1:
+        rest = [a for a in args[1:] if a != "--force"]
+        result = stop(rest, "--force" in args)
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    json.dump(result, sys.stdout, separators=(",", ":"))
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
