@@ -5,8 +5,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
+from unittest import mock
 
 PATH = os.path.join(os.path.dirname(__file__), "..", "bin", "port-peeker")
 sys.dont_write_bytecode = True
@@ -51,6 +53,40 @@ class Remote(unittest.TestCase):
     def test_bounds_what_a_machine_sends(self):
         self.assertEqual(c.tidy({"a": "x\x1b" * 1000, "b": [1] * 9999})["a"][:2], "x ")
         self.assertEqual(len(c.tidy([1] * 9999)), c.MAX_LISTENERS)
+
+    def fake_ssh(self, script):
+        """Scan one machine, with a stand-in for ssh. Returns the result and how long it took."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(f"{tmp}/ssh", "w") as f:
+                f.write(f"#!{sys.executable} -I\nimport sys, time\nw = sys.stdout.write\n{script}\n")
+            os.chmod(f"{tmp}/ssh", 0o755)
+            with mock.patch.dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}"), mock.patch.object(c, "RUNTIME", tmp):
+                began = time.monotonic()
+                return c.scan_remote("x", "me@example"), time.monotonic() - began
+
+    def test_reads_a_machine(self):
+        found, _ = self.fake_ssh("""w('{"listeners":[{"port":80},{"port":"x"}],"ephemeral":[1,2]}')""")
+        self.assertEqual(found["scan"], {"listeners": [{"port": 80}], "ephemeral": [1, 2]})
+        self.assertEqual(self.fake_ssh("sys.exit(255)")[0]["error"], "offline")
+        self.assertEqual(self.fake_ssh("sys.exit(127)")[0]["error"], "python")
+
+    def test_cuts_off_a_machine_that_floods(self):
+        """Stopped at the limit, not collected and cut afterwards: this one never ends by itself."""
+        found, took = self.fake_ssh("while True: w('x' * 65536)")
+        self.assertEqual(found["error"], "tooMuch")
+        self.assertLess(took, 5)
+
+    def test_gives_up_on_a_machine_that_dribbles(self):
+        script = "while True: w(' '); sys.stdout.flush(); time.sleep(0.02)"
+        real = c.bounded
+        with mock.patch.object(c, "bounded", lambda *args, timeout: real(*args, timeout=1)):
+            found, took = self.fake_ssh(script)
+        self.assertEqual(found["error"], "offline")
+        self.assertLess(took, 4)
+
+    def test_survives_nonsense(self):
+        for sent in ("'[' * 900000", "'[]'", "'{\"listeners\":[],\"ephemeral\":[1e999]}'", "'x'"):
+            self.assertEqual(self.fake_ssh(f"w({sent})")[0]["error"], "python", sent)
 
     def test_this_machine_is_not_remote(self):
         self.assertTrue(c.is_here("other@localhost") and c.is_here(os.uname().nodename))

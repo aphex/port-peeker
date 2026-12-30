@@ -22,9 +22,12 @@ import json
 import os
 import pwd
 import re
+import select
 import signal
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ME = os.getuid()
@@ -40,6 +43,9 @@ GENERIC = {"index", "main", "server", "cli", "app", "start", "run", "dev", "bin"
 SOCKET = re.compile(r"^(tcp|udp)\s+(\S+)\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$")
 USERS = re.compile(r'\("(.*?)",pid=(\d+),fd=\d+\)')
 MAX_LISTENERS = 500
+# A busy machine sends tens of kilobytes.
+MAX_REMOTE = 1_000_000
+parsing = threading.Lock()
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{ME}"
 TUNNEL = "port-peeker-tunnel-"
 HOST = re.compile(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9_][A-Za-z0-9._-]*")
@@ -408,6 +414,31 @@ def tidy(value, depth=0):
     return value if value is None or isinstance(value, (bool, int, float)) else None
 
 
+class TooMuch(Exception):
+    pass
+
+
+def bounded(argv, stdin, limit, timeout):
+    """(exit code, output) of a command, killed as soon as it sends more than limit bytes or takes too long."""
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    return process.wait(max(0.1, deadline - time.monotonic())), bytes(data)
+                data += chunk
+                if len(data) > limit:
+                    raise TooMuch
+        except BaseException:
+            process.kill()
+            raise
+
+
 def scan_remote(label, host):
     result = {"label": label, "host": host}
     if not HOST.fullmatch(host):
@@ -416,20 +447,24 @@ def scan_remote(label, host):
     os.makedirs(sockets, mode=0o700, exist_ok=True)
     try:
         with open(os.path.realpath(__file__), "rb") as me:
-            done = subprocess.run(
+            code, sent = bounded(
                 ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
                  "-o", "ControlMaster=auto", "-o", f"ControlPath={sockets}/%C", "-o", "ControlPersist=120",
                  "--", host, "python3 -I - scan"],
-                stdin=me, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+                me, MAX_REMOTE, timeout=10)
+    except TooMuch:
+        return {**result, "error": "tooMuch"}
     except (OSError, subprocess.SubprocessError):
         return {**result, "error": "offline"}
-    if done.returncode:
-        return {**result, "error": "offline" if done.returncode == 255 else "python"}
+    if code:
+        return {**result, "error": "offline" if code == 255 else "python"}
     try:
-        found = tidy(json.loads(done.stdout[:4_000_000]))
+        # Parsed JSON takes many times its size, so one machine's at a time.
+        with parsing:
+            found = tidy(json.loads(sent))
         rows = [r for r in found["listeners"] if type(r.get("port")) is int and 0 < r["port"] < 65536]
         return {**result, "scan": {"listeners": rows, "ephemeral": [int(p) for p in found["ephemeral"][:2]]}}
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return {**result, "error": "python"}
 
 

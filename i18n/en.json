@@ -47,6 +47,7 @@
   "machine.idle": "nothing listening",
   "machine.offline": "can't be reached",
   "machine.python": "couldn't scan it, is python3 installed there?",
+  "machine.tooMuch": "sent back too much to be a scan",
   "machine.invalid": "not a valid ssh host",
   "machine.gone": "nothing listening there any more",
   "chip.here": "here :%1",
