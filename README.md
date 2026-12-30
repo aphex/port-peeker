@@ -2,7 +2,7 @@
 
 An [Omarchy](https://omarchy.org/) bar plugin for the ports open on your machine: grouped by project, with the noisy apps muted and new or exposed ones pointed out. It can also bring servers on your other machines to `localhost` over SSH.
 
-<img src="screenshot.png" width="460" alt="The panel, with a project's services grouped together, one of them flagged as new and open to the network">
+<img src="preview.png" width="460" alt="The panel, with a project's services grouped together, one of them flagged as new and open to the network">
 
 ## What it does
 
@@ -27,9 +27,18 @@ Port Peeker doesn't connect to a port to find out what it is. Everything comes f
 omarchy plugin add https://github.com/aphex/port-peeker.git --enable
 ```
 
-It needs `python3` and `ss`, and uses `docker`, `wl-copy` and `xdg-terminal-exec` if they're there.
+It needs `python3` and `ss`, and uses `docker`, `wl-copy` and `xdg-terminal-exec` if they're there. [Other machines](#other-machines) also needs `ssh`, and `herdr` if you use its list.
 
 To open it with a key, bind `omarchy-shell aphex.port-peeker toggle`.
+
+To remove it, disconnect any [tunnels](#other-machines) first, then:
+
+```
+omarchy plugin remove aphex.port-peeker
+rm -r ~/.config/port-peeker ~/.local/state/port-peeker
+```
+
+The second line deletes its settings and history.
 
 ## Other machines
 
