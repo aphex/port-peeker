@@ -41,31 +41,35 @@ Add this to `~/.config/port-peeker/config.json` to use the machines saved in [he
 "machines": { "herdr": true, "hosts": ["me@workstation"] }
 ```
 
-An *Other machines* tab appears (`o` switches to it), with a section for each listing your servers there. `Enter` on one opens an SSH tunnel to it and then your browser. It keeps the same port number when that's free here, and otherwise adds 10000, so `:5173` becomes `:15173`.
+An *Other machines* tab appears (`Alt+T` switches to it), with a section for each listing your servers there. `Enter` on one opens an SSH tunnel to it and then your browser. It keeps the same port number when that's free here, and otherwise adds 10000, so `:5173` becomes `:15173`.
 
 - It uses your own SSH setup, and needs a login that works without a prompt. The other machine needs `python3` and `ss`; nothing is installed there.
-- Machines are contacted only while that tab is showing: when you open it, then every 30 seconds, or when you press `r`. The tab itself says how many tunnels are open, which it knows without asking them.
+- Machines are contacted only while that tab is showing: when you open it, then every 30 seconds, or when you press `Alt+R`. The tab itself says how many tunnels are open, which it knows without asking them.
 - Tunnels listen on localhost only. They reconnect by themselves and last until you disconnect them or log out.
 - A server that only listens on its own localhost works too.
 
 ## Keys
 
+Click the magnifier to search, or just start typing. The best match is picked, and `Enter` opens it. Letters always type, so shortcuts use `Alt`.
+
 | Key | On a port | On a group |
 | --- | --- | --- |
-| `↑` `↓` / `j` `k` | Move | Move |
+| `↑` `↓` / `Ctrl+K` `Ctrl+J` | Move | Move |
 | `Enter` | Open in browser | Fold or unfold |
-| `y` | Copy its address | |
-| `t` | Open a terminal in its folder | |
-| `g` | Move to a group | |
-| `n` | Rename | Rename, or merge |
-| `p` | Pin | |
-| `m` | Mute or unmute | Mute |
-| `f` | It's fine, stop warning me (again to undo) | |
-| `x` | Stop | Stop everything in it |
-| `c` | On another machine's port: connect or disconnect | |
-| `o` | Switch between this machine and the others | Same |
-| `/` | Search the tab, folded sections too | |
-| `r` | Refresh | |
+| `←` `→` | `←` goes up to its group | Fold or unfold |
+| `Alt+Y` | Copy its address | |
+| `Alt+S` | Open a terminal (shell) in its folder | |
+| `Alt+G` | Move to a group | |
+| `Alt+N` | Rename | Rename, or merge |
+| `Alt+P` | Pin | |
+| `Alt+M` | Mute or unmute | Mute |
+| `Alt+W` | It's fine, stop warning me (again to undo) | |
+| `Alt+X` / `Delete` | Stop, with a second press | Stop everything in it |
+| `Alt+C` | On another machine's port: connect or disconnect | |
+| `Alt+F` | Search the tab, folded sections too | Same |
+| `Esc` | Close the search, then the panel | Same |
+| `Alt+T` | Switch between this machine and the others | Same |
+| `Alt+R` | Refresh | Same |
 
 ## Settings
 

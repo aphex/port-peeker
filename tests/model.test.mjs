@@ -216,3 +216,11 @@ test("the machines tab holds machines only, and the main one none", () => {
   assert.deepEqual(headers(M.buildMachineItems(machines, pinned, state, "")), ["machine:a"])
   assert.deepEqual(headers(M.buildItems([], pinned, state, "")), ["group:acme-store", "recent"])
 })
+
+test("a search lands on the first row Enter can open", () => {
+  const item = (key, row) => ({ type: "row", key, row: { proto: "tcp", kind: "project", ...row } })
+  const down = item("down", { down: true }), system = item("system", { kind: "system" }), up = item("up")
+  assert.equal(M.bestMatch([{ type: "header", key: "h" }, down, system, up]), "up")
+  assert.equal(M.bestMatch([{ type: "header", key: "h" }, system]), "system")
+  assert.equal(M.bestMatch([]), "")
+})

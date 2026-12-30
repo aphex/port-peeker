@@ -21,8 +21,11 @@ Panel {
   readonly property color faint: Util.alpha(foreground, 0.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
+  // Letters only ever type, so shortcuts need Alt.
+  property bool searching: false
   property string query: ""
-  // What the text field is for: "", "search", "group", "rename" or "renameGroup".
+  readonly property string search: query.trim()
+  // What the text field is for: "" (search, while that's open), "group", "rename" or "renameGroup".
   property string editing: ""
   property var editTarget: null
   property string cursorKey: ""
@@ -38,8 +41,8 @@ Panel {
   onWatchingMachinesChanged: countMachines(watchingMachines)
 
   readonly property var items: !service || !opened ? []
-    : (elsewhere ? Model.buildMachineItems(service.machines, config, service.stored, query)
-      : Model.buildItems(service.rows, config, service.stored, query))
+    : (elsewhere ? Model.buildMachineItems(service.machines, config, service.stored, search)
+      : Model.buildItems(service.rows, config, service.stored, search))
   // The rows only redraw when something on them changed, so a rescan
   // doesn't blink the panel or drop a tooltip.
   property var shownItems: []
@@ -76,26 +79,50 @@ Panel {
     else service.machinesHidden()
   }
 
-  function showTab(machines) {
-    if (elsewhere === machines || (machines && !hasMachines)) return
-    if (editing) endEdit()
-    query = ""
-    cursorKey = ""
+  // The best match is picked as you type, so Enter acts on it.
+  function setQuery(text) {
     armedKey = ""
-    elsewhere = machines
+    query = text
+    cursorKey = search ? Model.bestMatch(items) : ""
     if (ui) ui.flick.contentY = 0
+  }
+
+  // From the icon, Alt+F, or just starting to type.
+  function openSearch(text) {
+    if (!ui || !service) return
+    if (editing) endEdit()
+    searching = true
+    ui.field.text = text
+    setQuery(text)
+    takeFocus()
+  }
+
+  function closeSearch() {
+    searching = false
+    setQuery("")
+    if (ui && !editing) ui.field.text = ""
+    takeFocus()
+  }
+
+  function takeFocus() { if (ui) (searching || editing ? ui.field : ui).forceActiveFocus() }
+
+  function showTab(machines) {
+    if (machines && !hasMachines) return
+    if (editing) endEdit()
+    closeSearch()
+    if (elsewhere === machines) return
+    elsewhere = machines
   }
 
   onOpenedChanged: {
     elsewhere = false
     count(opened)
-    if (opened) {
-      cursorKey = ""
-      query = ""
-      endEdit()
-      if (ui) ui.flick.contentY = 0
-    }
+    query = ""
+    searching = false
+    cursorKey = ""
     armedKey = ""
+    endEdit()
+    if (opened && ui) ui.flick.contentY = 0
   }
   onServiceChanged: { counted = false; machinesCounted = false; count(opened); countMachines(watchingMachines) }
   Component.onDestruction: { count(false); countMachines(false) }
@@ -126,6 +153,18 @@ Panel {
     if (ui) ui.reveal(index)
   }
 
+  // Right unfolds a section, left folds it or goes up to it from a row.
+  function sideways(dx) {
+    if (!current) return
+    if (current.type === "header") { if (current.folded === (dx > 0)) activate(current) }
+    else if (dx < 0) {
+      var index = shownItems.indexOf(current)
+      while (index > 0 && shownItems[index].type !== "header") index--
+      setCursor(shownItems[index].key)
+      if (ui) ui.reveal(index)
+    }
+  }
+
   function setCursor(key) {
     if (cursorKey === key) return
     cursorKey = key
@@ -136,7 +175,8 @@ Panel {
 
   function activate(item) {
     if (!item) return
-    if (item.type === "header") service.setFolded(item.section, !item.folded)
+    // A search shows every section unfolded, so there's nothing to fold.
+    if (item.type === "header") { if (!search) service.setFolded(item.section, !item.folded) }
     else if (item.type === "row" && !item.row.down && item.row.kind !== "system") openRow(item.row)
   }
 
@@ -197,18 +237,19 @@ Panel {
 
   function beginEdit(mode, target) {
     if (!ui) return
-    editTarget = target || null
+    armedKey = ""
+    editTarget = target
     editing = mode
-    var field = ui.field
-    field.text = mode === "search" ? query : (mode === "group" || mode === "renameGroup" ? target.group || "" : target.label)
-    field.forceActiveFocus()
-    if (mode !== "search") field.selectAll()
+    ui.field.text = mode === "rename" ? target.label : target.group || ""
+    ui.field.forceActiveFocus()
+    ui.field.selectAll()
   }
 
   function endEdit() {
     editing = ""
     editTarget = null
-    if (ui) ui.forceActiveFocus()
+    if (ui) ui.field.text = query
+    takeFocus()
   }
 
   function commitEdit(text) {
@@ -219,23 +260,45 @@ Panel {
     endEdit()
   }
 
-  function cancelEdit() {
-    if (editing === "search") query = ""
-    endEdit()
+  // Everything but typing. True when it was one of these.
+  function handleKey(event) {
+    var key = Util.readingKey(event), mods = event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+    if (mods === Qt.AltModifier) {
+      if (!editing && event.key >= Qt.Key_A && event.key <= Qt.Key_Z) shortcut(String.fromCharCode(event.key).toLowerCase())
+      return true
+    }
+    if (mods === Qt.ControlModifier && (event.key === Qt.Key_J || event.key === Qt.Key_K)) key = event.key === Qt.Key_J ? Qt.Key_Down : Qt.Key_Up
+    else if (mods) return false
+    if (key === Qt.Key_Escape) {
+      if (armedKey) armedKey = ""
+      else if (editing) endEdit()
+      else if (searching) closeSearch()
+      else close()
+    }
+    else if (key === Qt.Key_Tab || key === Qt.Key_Backtab) switchPanel(key === Qt.Key_Backtab || (event.modifiers & Qt.ShiftModifier) ? -1 : 1)
+    else if (key === Qt.Key_Return || key === Qt.Key_Enter) { if (editing) commitEdit(ui.field.text); else activate(current) }
+    else if (key === Qt.Key_Down || key === Qt.Key_Up) { if (!editing) move(key === Qt.Key_Down ? 1 : -1) }
+    else if (editing || query) return false
+    // With nothing typed there's no text for these to act on.
+    else if (key === Qt.Key_Left || key === Qt.Key_Right) sideways(key === Qt.Key_Right ? 1 : -1)
+    else if (key === Qt.Key_Delete) { if (current) stop(current) }
+    else return false
+    return true
   }
 
-  function key(text) {
+  function shortcut(text) {
+    if (!service) return
     var item = current
     var row = item && item.type === "row" ? item.row : null
-    if (text === "o") { showTab(!elsewhere); return }
-    if (row && row.remote && text !== "/" && text !== "r") {
-      if (text === "c") toggleTunnel(row)
-      else if (text === "y") copyRow(row)
-      return
-    }
-    if (text === "/") beginEdit("search")
+    if (text === "f") { if (searching) closeSearch(); else openSearch("") }
+    else if (text === "t") showTab(!elsewhere)
     else if (text === "r") { service.refresh(); service.refreshRemotes() }
     else if (!item) return
+    else if (text === "x") stop(item)
+    else if (row && row.remote) {
+      if (text === "c") toggleTunnel(row)
+      else if (text === "y") copyRow(row)
+    }
     else if (text === "n") {
       if (row) beginEdit("rename", row)
       else if (item.type === "header" && item.group) beginEdit("renameGroup", item)
@@ -244,10 +307,10 @@ Panel {
     else if (!row) return
     else if (text === "g") beginEdit("group", row)
     else if (text === "p") service.setConfig(Model.togglePin(config, row))
-    else if (text === "f") trust(row)
+    else if (text === "w") trust(row)
     else if (row.down) return
     else if (text === "y") copyRow(row)
-    else if (text === "t") terminalAt(row)
+    else if (text === "s") terminalAt(row)
   }
 
   Commons.Translations { id: catalog; directory: Qt.resolvedUrl("i18n") }
@@ -293,12 +356,19 @@ Panel {
     contentWidth: panel.fittedContentWidth(Style.space(460))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(680))
 
-    content: PanelKeyCatcher {
-      id: catcher
+    content: Item {
+      id: content
       property alias flick: flick
       property alias field: field
       anchors.fill: parent
-      blocked: field.activeFocus
+      focus: true
+      Keys.onPressed: function(event) {
+        if (root.handleKey(event)) event.accepted = true
+        else if (!(event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && /^[^\s\x00-\x1f\x7f]$/.test(event.text)) {
+          root.openSearch(event.text)
+          event.accepted = true
+        }
+      }
       implicitHeight: top.height + flick.contentHeight + footer.height + Style.space(20)
 
       function reveal(index) {
@@ -307,20 +377,6 @@ Panel {
         if (item.y < flick.contentY) flick.contentY = index === 0 ? 0 : item.y
         else if (item.y + item.height > flick.contentY + flick.height) flick.contentY = item.y + item.height - flick.height
       }
-
-      onMoveRequested: function(dx, dy) {
-        if (dy) root.move(dy)
-        else if (root.current && root.current.type === "header" && root.current.folded === (dx > 0)) root.activate(root.current)
-      }
-      onActivateRequested: root.activate(root.current)
-      onDeleteRequested: if (root.current) root.stop(root.current)
-      onCloseRequested: {
-        if (root.armedKey) root.armedKey = ""
-        else if (root.query) root.query = ""
-        else root.close()
-      }
-      onTabRequested: function(direction) { root.switchPanel(direction) }
-      onTextKey: function(text, modifiers) { if (!(modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) root.key(text) }
 
       Column {
         id: top
@@ -354,9 +410,9 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             iconText: "󰍉"
             tooltipText: strings.t("action.search")
-            foreground: root.foreground
+            foreground: root.searching ? Commons.Color.accent : root.foreground
             fontFamily: root.fontFamily
-            onClicked: root.editing === "search" ? root.cancelEdit() : root.beginEdit("search")
+            onClicked: root.shortcut("f")
           }
         }
 
@@ -389,9 +445,10 @@ Panel {
 
         TextField {
           id: field
-          visible: root.editing !== "" || root.query !== ""
+          visible: root.searching || root.editing !== ""
           width: parent.width
           maximumLength: 60
+          activeFocusOnTab: false
           foreground: root.foreground
           font.family: root.fontFamily
           placeholderText: {
@@ -400,19 +457,9 @@ Panel {
             if (root.editing === "renameGroup") return strings.t("edit.renameGroup").arg(root.editTarget.group)
             return strings.t("edit.search")
           }
-          onTextEdited: if (root.editing === "search") root.query = text
-          onActiveFocusChanged: if (activeFocus && !root.editing) root.editing = "search"
+          onTextEdited: if (!root.editing) root.setQuery(text)
           Keys.priority: Keys.BeforeItem
-          Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Escape) root.cancelEdit()
-            else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.commitEdit(text)
-            else if (root.editing === "search" && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
-              root.endEdit()
-              root.move(event.key === Qt.Key_Down ? 1 : -1)
-            }
-            else return
-            event.accepted = true
-          }
+          Keys.onPressed: function(event) { if (root.handleKey(event)) event.accepted = true }
         }
       }
 
@@ -446,7 +493,7 @@ Panel {
               if (!root.service) return strings.t("noService")
               if (root.service.scanFailed && !root.elsewhere) return strings.t("scanFailed")
               if (!root.service.scanned) return strings.t("loading")
-              if (root.query) return root.shownItems.length ? "" : strings.t("noMatches")
+              if (root.search) return root.shownItems.length ? "" : strings.t("noMatches")
               if (root.elsewhere) return root.shownItems.length ? "" : strings.t(root.service.lookingAround ? "machine.pending" : "noMachines")
               return root.summary.open || root.shownItems.some(function(i) { return i.group || i.section === "other" }) ? "" : strings.t("empty")
             }
@@ -476,9 +523,11 @@ Panel {
           var notice = root.service ? root.service.notice : ""
           if (notice === "copied") return strings.t("notice.copied").arg(root.copied)
           if (notice) return strings.t("notice." + notice)
-          if (root.editing) return strings.t(root.editing === "search" ? "hint.search" : "hint.edit")
-          if (root.elsewhere) return strings.t("hint.remote")
-          return strings.t(root.current && root.current.type === "header" ? "hint.header" : "hint.row")
+          if (root.editing) return strings.t("hint.edit")
+          if (!root.current) return strings.t(root.searching ? "hint.search" : (root.elsewhere ? "hint.machines" : "hint.none"))
+          if (root.current.type === "header" && root.current.group) return strings.t("hint.header")
+          if (root.current.type !== "row") return strings.t(root.elsewhere ? "hint.machines" : "hint.none")
+          return strings.t(root.elsewhere ? "hint.remote" : "hint.row")
         }
       }
     }

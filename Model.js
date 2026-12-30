@@ -380,6 +380,14 @@ function buildItems(rows, config, state, query, machines) {
   return out
 }
 
+// The row a search lands on: the first that Enter can open, or just the first.
+function bestMatch(items) {
+  var rows = items.filter(function(item) { return item.type === "row" })
+  var opens = rows.filter(function(item) { return !item.row.down && item.row.kind !== "system" && item.row.proto === "tcp" })
+  var best = opens[0] || rows[0]
+  return best ? best.key : ""
+}
+
 // The other tab: the machines alone, without this one's pins and history.
 function buildMachineItems(machines, config, state, query) {
   return buildItems([], edit(config, function(c) { c.pins = {} }), { folded: state.folded, recent: [] }, query, machines)

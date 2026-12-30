@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "aphex.port-peeker",
   "name": "Port Peeker",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": "aphex",
   "license": "MIT",
   "description": "Open ports grouped by project, noisy apps muted, new or exposed ones pointed out, and servers on your other machines a key press away.",
